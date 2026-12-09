@@ -494,7 +494,7 @@ func run(ctx context.Context, cfg config) (metrics, int) {
 			return finish(classPrelude, 1)
 		}
 		// The runner's own refusal, known by its own word on the engine's stdout and never by the engine's message.
-		if cfg.task != nil && sentinelRan(outPath, repartitionedSentinel) {
+		if cfg.task != nil && cfg.task.Mode != "append" && sentinelRan(outPath, repartitionedSentinel) {
 			return finish(classPartitioningChanged, 1)
 		}
 		head := readHead(errorLog, 64<<10)

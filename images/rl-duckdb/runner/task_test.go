@@ -650,6 +650,11 @@ func fakeTaskEngine(mode string, script string, home string) int {
 		fmt.Println(writeStagedSentinel)
 		fmt.Fprintln(os.Stderr, "HTTP Error: the commit's answer was lost")
 		return 1
+	case "task_sentinel_on_an_append":
+		// The word the partition check prints, from an engine that fails in an append, which never runs that check.
+		fmt.Println(repartitionedSentinel)
+		fmt.Fprintln(os.Stderr, "Binder Error: whatever")
+		return 1
 	case "task_killed_in_write":
 		fmt.Println(writeBeginSentinel)
 		_ = killSelf()
@@ -689,6 +694,8 @@ func mode2spec(mode string) string {
 	switch mode {
 	case "task_fail_in_transaction", "task_fail_at_commit", "task_ok":
 		return "overwrite"
+	case "task_sentinel_on_an_append":
+		return "append"
 	}
 	return "merge"
 }
@@ -713,6 +720,8 @@ func TestTheClaimIsWhatTheEngineGotToAndTheStatusIsTheRunnersOwn(t *testing.T) {
 		{"task_ok", "committed", "succeeded", "", 0, nil},
 		{"task_skipped", "no_change", "succeeded", "", 0, nil},
 		{"task_fail_before_write", "not_committed", "failed", classBinder, 1, nil},
+		// The refusal's word is the runner's own for a table it asked about, and an append asks about none: the word on the engine's stdout of an append is not the refusal.
+		{"task_sentinel_on_an_append", "not_committed", "failed", classBinder, 1, nil},
 		{"task_fail_in_transaction", "not_committed", "failed", classSQL, 1, nil},
 		{"task_fail_at_commit", "unknown", "failed", classHTTP, 1, nil},
 		{"task_killed_in_write", "unknown", "failed", classOOM, 1, nil},
