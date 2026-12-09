@@ -21,6 +21,10 @@ import (
 // their syntax and semantics are the engine's. The attached database is a native one, not an Iceberg REST table: what DuckDB's iceberg extension does with the same statements (two
 // snapshots for an overwrite, merge-on-read for a MERGE) rests on docs/measurements/2026-09-29-duckdb-1.5.5-iceberg-writes.md, from which every statement here is taken, and not on this
 // file. A write into a NESTED namespace through the dotted-schema form was not measured on Iceberg either; here "a.b" is a native schema of that name.
+//
+// THE CATALOG'S ANSWER IS A STAND-IN. A native database has no iceberg_load_table_response, so the prelude makes a table macro of that name over a table the test fills: one row for each name the
+// engine would be asked about, holding the table's partition specs. The real function, its VARIANT answer and the names it resolves were run on the pinned image against a REST catalog and are
+// recorded in the private repository's measurement; they are not in this file.
 
 type taskRig struct {
 	t    *testing.T
@@ -34,7 +38,9 @@ func newTaskRig(t *testing.T) *taskRig {
 	work := t.TempDir()
 	r := &taskRig{t: t, bin: duckdbBinary(t), work: work, db: filepath.Join(work, "cat.duckdb")}
 	r.seed(`CREATE SCHEMA "a.b";
-CREATE TABLE "a.b".t (id INTEGER, d DATE, ts TIMESTAMP, v VARCHAR);`)
+CREATE TABLE "a.b".t (id INTEGER, d DATE, ts TIMESTAMP, v VARCHAR);
+CREATE TABLE main.rl_fake_specs (name VARCHAR, specs INTEGER[]);
+INSERT INTO main.rl_fake_specs VALUES ('rl_catalog."a.b"."t"', [0]);`)
 	return r
 }
 
@@ -71,8 +77,9 @@ func (r *taskRig) run(spec, query string, env map[string]string) (metrics, int, 
 	vars := map[string]string{
 		"RL_QUERY_FILE":   write("query.sql", query),
 		"RL_TASK_FILE":    write("task.json", spec),
-		"RL_PRELUDE_FILE": write("prelude.sql", fmt.Sprintf("ATTACH %s AS rl_catalog;\n", sqlString(r.db))),
-		"RL_INIT_FILE":    write("init.sql", ""),
+		"RL_PRELUDE_FILE": write("prelude.sql", fmt.Sprintf("ATTACH %s AS rl_catalog;\n"+fakeLoadTableResponse, sqlString(r.db))),
+		// No autoload: a name the stand-in does not define must be an error here and never a download.
+		"RL_INIT_FILE":    write("init.sql", "SET autoinstall_known_extensions=false;\nSET autoload_known_extensions=false;\n"),
 		"RL_WORK_DIR":     filepath.Join(r.work, "w"),
 		"RL_DUCKDB_BIN":   r.bin,
 		"RL_THREADS":      "2",
@@ -93,6 +100,9 @@ func (r *taskRig) run(spec, query string, env map[string]string) (metrics, int, 
 	emit(&out, m)
 	return m, code, strings.Split(strings.TrimSpace(out.String()), "\n")
 }
+
+// fakeLoadTableResponse is the stand-in: the catalog's answer for a name, in the shape the runner reads (a VARIANT with a `partition-specs` array), and no row for a name it does not hold.
+const fakeLoadTableResponse = "CREATE TEMP MACRO iceberg_load_table_response(n) AS TABLE SELECT {'partition-specs': specs}::VARIANT AS metadata FROM rl_catalog.main.rl_fake_specs WHERE name = n;\n"
 
 func taskSpecJSON(mode, extra string) string {
 	if extra != "" {
@@ -291,8 +301,11 @@ func TestAMergeRefusesADuplicateOrNullKeyInItsSourceBeforeWritingAnything(t *tes
 // A name is one quoted identifier, whatever it holds: a keyword, a quote, a space, a dot in the table (not in a level).
 func TestTheTargetAndItsColumnsAreQuotedAsIdentifiersWhateverTheyHold(t *testing.T) {
 	r := newTaskRig(t)
-	r.seed(`CREATE SCHEMA "we""ird.sch ema"; CREATE TABLE "we""ird.sch ema"."order" ("select" INTEGER, "a b" VARCHAR)`)
-	spec := `{"v":2,"attempt":"att-1","mode":"merge","target":{"warehouse":"wh","namespace":["we\"ird","sch ema"],"name":"order"},"unique_key":["select"],"base_snapshot_id":"0"}`
+	r.seed(`CREATE SCHEMA "we""ird.sch ema"; CREATE TABLE "we""ird.sch ema"."order" ("select" INTEGER, "a b" VARCHAR);
+CREATE SCHEMA "w'ird.sch ema"; CREATE TABLE "w'ird.sch ema"."order" ("select" INTEGER, "a ""b" VARCHAR);
+INSERT INTO main.rl_fake_specs VALUES ('rl_catalog."w''ird.sch ema"."order"', [0])`)
+	// A namespace holding a double quote: an append composes it (the writes that ask the catalog are refused for such a name, below).
+	spec := `{"v":2,"attempt":"att-1","mode":"append","target":{"warehouse":"wh","namespace":["we\"ird","sch ema"],"name":"order"},"base_snapshot_id":"0"}`
 	_, code, lines := r.run(spec, `SELECT 1 AS "select", 'x' AS "a b"`, nil)
 	if code != 0 {
 		t.Fatalf("exit %d: %q", code, lines)
@@ -300,6 +313,170 @@ func TestTheTargetAndItsColumnsAreQuotedAsIdentifiersWhateverTheyHold(t *testing
 	wantClaimBase(t, lines, "committed", "0")
 	if got := r.cli(`SELECT "select", "a b" FROM "we""ird.sch ema"."order"`); got != "1,x" {
 		t.Errorf("table = %q", got)
+	}
+	// A merge with a quote, a space and a keyword in the names it quotes, and a single quote in the name it asks the catalog about.
+	spec = `{"v":2,"attempt":"att-1","mode":"merge","target":{"warehouse":"wh","namespace":["w'ird","sch ema"],"name":"order"},"unique_key":["select"],"base_snapshot_id":"0"}`
+	_, code, lines = r.run(spec, `SELECT 1 AS "select", 'x' AS "a ""b"`, nil)
+	if code != 0 {
+		t.Fatalf("exit %d: %q", code, lines)
+	}
+	wantClaimBase(t, lines, "committed", "0")
+	if got := r.cli(`SELECT "select", "a ""b" FROM "w'ird.sch ema"."order"`); got != "1,x" {
+		t.Errorf("table = %q", got)
+	}
+}
+
+// THE PARTITION CHECK (task.go). The three writes that remove or change rows, and what each leaves behind.
+var rowChangingModes = []struct{ mode, extra string }{
+	{"overwrite", ""},
+	{"merge", `"unique_key":["id"]`},
+	{"partition_overwrite", `"partition":{"column":"d","start":{"kind":"date","value":"2026-09-02"}}`},
+}
+
+const (
+	oneKeptRow  = `INSERT INTO "a.b".t VALUES (1, DATE '2026-09-02', NULL, 'keep')`
+	changingRow = `SELECT 1 AS id, DATE '2026-09-02' AS d, NULL::TIMESTAMP AS ts, 'changed' AS v`
+)
+
+func TestATableWithMoreThanOnePartitionSpecIsNotMergedIntoOrReplaced(t *testing.T) {
+	for _, mode := range rowChangingModes {
+		for _, specs := range []string{"[0, 1]", "[0, 1, 2]"} {
+			r := newTaskRig(t)
+			r.seed(oneKeptRow)
+			r.seed(`UPDATE main.rl_fake_specs SET specs = ` + specs)
+			m, code, lines := r.run(taskSpecJSON(mode.mode, mode.extra), changingRow, nil)
+			if code != 1 || m.Status != "failed" || m.ErrorClass != "partitioning_changed" {
+				t.Errorf("%s %s: metrics = %+v code %d, want a failure of class partitioning_changed", mode.mode, specs, m, code)
+			}
+			wantClaim(t, lines, "not_committed")
+			if got := r.rows(); got != "1,2026-09-02,,keep" {
+				t.Errorf("%s %s: table = %q, want it untouched", mode.mode, specs, got)
+			}
+			log, err := os.ReadFile(filepath.Join(r.work, "w", "error.log"))
+			const sentence = "This table's partitioning has been changed. DuckDB cannot yet change or replace rows in such a table in a way every engine sees, so nothing was written. Appending rows still works."
+			if err != nil || !strings.Contains(string(log), sentence) {
+				t.Errorf("%s %s: the log does not carry the sentence: %v\n%s", mode.mode, specs, err, log)
+			}
+		}
+	}
+	// An overwrite of an empty result still deletes, so it is still refused.
+	r := newTaskRig(t)
+	r.seed(oneKeptRow)
+	r.seed(`UPDATE main.rl_fake_specs SET specs = [0, 1]`)
+	m, _, lines := r.run(taskSpecJSON("overwrite", ""), changingRow+" WHERE false", nil)
+	if m.ErrorClass != "partitioning_changed" {
+		t.Errorf("an empty overwrite: %+v", m)
+	}
+	wantClaim(t, lines, "not_committed")
+	if got := r.rows(); got != "1,2026-09-02,,keep" {
+		t.Errorf("an empty overwrite: table = %q, want it untouched", got)
+	}
+}
+
+func TestAnAppendIsNotAskedAboutPartitionSpecs(t *testing.T) {
+	for _, seed := range []string{`UPDATE main.rl_fake_specs SET specs = [0, 1]`, `DELETE FROM main.rl_fake_specs`} {
+		r := newTaskRig(t)
+		r.seed(seed)
+		m, code, lines := r.run(taskSpecJSON("append", ""), changingRow, nil)
+		if code != 0 || m.Status != "succeeded" {
+			t.Fatalf("%s: metrics = %+v code %d", seed, m, code)
+		}
+		wantClaim(t, lines, "committed")
+		if got := r.rows(); got != "1,2026-09-02,,changed" {
+			t.Errorf("%s: table = %q", seed, got)
+		}
+	}
+}
+
+// FAIL CLOSED: anything but a count of one is a refusal, and none of these says the partitioning changed, because the runner does not know that.
+func TestPartitionSpecsThatCannotBeCountedStopTheWrite(t *testing.T) {
+	cases := []struct{ name, seed, macro string }{
+		{name: "the catalog holds no answer for the table", seed: `DELETE FROM main.rl_fake_specs`},
+		{name: "no spec at all", seed: `UPDATE main.rl_fake_specs SET specs = []`},
+		{name: "a null for the specs", seed: `UPDATE main.rl_fake_specs SET specs = NULL`},
+		{name: "two answers", seed: `INSERT INTO main.rl_fake_specs SELECT * FROM main.rl_fake_specs`},
+		{name: "an answer with no such key", macro: "SELECT {'other': 1}::VARIANT AS metadata"},
+		{name: "specs that are not a list", macro: "SELECT {'partition-specs': 'one'}::VARIANT AS metadata"},
+		{name: "a request that fails", macro: "SELECT error('HTTP 500')::VARIANT AS metadata"},
+	}
+	for _, tc := range cases {
+		for _, mode := range rowChangingModes {
+			r := newTaskRig(t)
+			r.seed(oneKeptRow)
+			var env map[string]string
+			if tc.seed != "" {
+				r.seed(tc.seed)
+			}
+			if tc.macro != "" {
+				p := filepath.Join(r.work, "other_prelude.sql")
+				prelude := fmt.Sprintf("ATTACH %s AS rl_catalog;\nCREATE TEMP MACRO iceberg_load_table_response(n) AS TABLE %s;\n", sqlString(r.db), tc.macro)
+				if err := os.WriteFile(p, []byte(prelude), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				env = map[string]string{"RL_PRELUDE_FILE": p}
+			}
+			m, code, lines := r.run(taskSpecJSON(mode.mode, mode.extra), changingRow, env)
+			if code == 0 || m.Status != "failed" || m.ErrorClass == "partitioning_changed" {
+				t.Errorf("%s / %s: metrics = %+v code %d, want a failure that is not partitioning_changed", tc.name, mode.mode, m, code)
+			}
+			wantClaim(t, lines, "not_committed")
+			if got := r.rows(); got != "1,2026-09-02,,keep" {
+				t.Errorf("%s / %s: table = %q, want it untouched", tc.name, mode.mode, got)
+			}
+		}
+	}
+}
+
+// A name holding a double quote is not asked about: the pinned function's parser drops the quote and would answer for ANOTHER table (measured). The stand-in here says "one spec" for every
+// name, so a runner that asked would write.
+func TestANameHoldingADoubleQuoteIsNotMergedIntoOrReplaced(t *testing.T) {
+	for _, target := range []struct{ levels, name, table string }{
+		{`["a","b"]`, `q\"t`, `"a.b"."q""t"`},
+		{`["we\"ird"]`, `t`, `"we""ird".t`},
+	} {
+		for _, mode := range rowChangingModes {
+			r := newTaskRig(t)
+			r.seed(`CREATE SCHEMA IF NOT EXISTS "we""ird"; CREATE TABLE ` + target.table + ` (id INTEGER, d DATE, ts TIMESTAMP, v VARCHAR);
+INSERT INTO ` + target.table + ` VALUES (1, DATE '2026-09-02', NULL, 'keep')`)
+			p := filepath.Join(r.work, "yes_prelude.sql")
+			if err := os.WriteFile(p, []byte(fmt.Sprintf("ATTACH %s AS rl_catalog;\nCREATE TEMP MACRO iceberg_load_table_response(n) AS TABLE SELECT {'partition-specs': [0]}::VARIANT AS metadata;\n", sqlString(r.db))), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			extra := ""
+			if mode.extra != "" {
+				extra = "," + mode.extra
+			}
+			spec := fmt.Sprintf(`{"v":2,"attempt":"att-1","mode":%q,"target":{"warehouse":"wh","namespace":%s,"name":"%s"},"base_snapshot_id":"4711"%s}`, mode.mode, target.levels, target.name, extra)
+			m, code, lines := r.run(spec, changingRow, map[string]string{"RL_PRELUDE_FILE": p})
+			if code == 0 || m.Status != "failed" || m.ErrorClass == "partitioning_changed" {
+				t.Errorf("%s / %s: metrics = %+v code %d, want a failure", target.table, mode.mode, m, code)
+			}
+			wantClaim(t, lines, "not_committed")
+			if got := r.cli(`SELECT v FROM ` + target.table); got != "keep" {
+				t.Errorf("%s / %s: table = %q, want it untouched", target.table, mode.mode, got)
+			}
+		}
+	}
+}
+
+// The real function is asked about the SAME name the write names, as one string.
+func TestThePartitionCheckAsksAboutTheTargetItWrites(t *testing.T) {
+	var s taskSpec
+	s.Mode, s.Target.Namespace, s.Target.Name = "merge", []string{"gold", "sales"}, "o'rders"
+	got := s.partitionCheckSQL()
+	for _, want := range []string{
+		`iceberg_load_table_response('rl_catalog."gold.sales"."o''rders"')`,
+		`len(metadata['partition-specs']::VARIANT[])`,
+		`SELECT 'RL_PARTITIONING_CHANGED' FROM __rl_target_specs WHERE n > 1;`,
+		`WHERE n IS DISTINCT FROM 1;`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the check does not hold %q:\n%s", want, got)
+		}
+	}
+	s.Mode = "append"
+	if got := s.partitionCheckSQL(); got != "" {
+		t.Errorf("an append is asked: %s", got)
 	}
 }
 

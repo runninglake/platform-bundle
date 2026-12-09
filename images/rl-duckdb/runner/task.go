@@ -37,6 +37,11 @@ import (
 // a duplicate only for a key already in the table, and lands a duplicate NEW key twice, m810 P3), and a partition overwrite's result holds no row outside the partition it replaces (a row
 // outside would not be deleted by a retry, and the retry would write it twice). A refusal is an ordinary engine error before the first write: not_committed.
 //
+// A TABLE WHOSE PARTITIONING HAS CHANGED TAKES APPENDS ONLY. After a table's partition spec changes, the pinned engine (1.5.5) files the position delete for a row of an older data file under the
+// new spec: it reads the row as gone itself, and an engine that holds a delete to its own spec still returns it, with no error on either side. So before a merge, an overwrite or a partition
+// overwrite the runner asks the catalog for the table's partition specs and refuses more than one, and refuses too when it cannot count them. An append writes no delete and is not asked.
+// The check reads the table before the write does, so a repartitioning that lands between the two is not seen by it.
+//
 // THE CLAIM, and only what the runner knows. Directly before the RL_METRICS line it prints
 //
 //	RL_TASK {"v":1,"attempt":"<attempt id>","outcome":"committed","base_snapshot_id":"123","committed_snapshot_id":"0","files_written":0,"bytes_written":0}
@@ -67,6 +72,13 @@ const (
 	writeStagedSentinel    = "RL_WRITE_STAGED"
 	writeCommittedSentinel = "RL_WRITE_COMMITTED"
 	writeSkippedSentinel   = "RL_WRITE_SKIPPED"
+	// repartitionedSentinel is printed when the partition check found more than one spec, before the error that stops the script: the runner's class for it is chosen from this word and never
+	// from the engine's message.
+	repartitionedSentinel = "RL_PARTITIONING_CHANGED"
+
+	// repartitionedRefusal is the sentence the refusal carries, approved as written. specsUnreadable is what the log says when the specs could not be counted; it claims nothing about the table.
+	repartitionedRefusal = "This table's partitioning has been changed. DuckDB cannot yet change or replace rows in such a table in a way every engine sees, so nothing was written. Appending rows still works."
+	specsUnreadable      = "the table's partition specs could not be read"
 
 	// The generated files, under the work directory's tmp.
 	writeApplyScript  = "rl_write_apply.sql"
@@ -312,6 +324,7 @@ func (s *taskSpec) writeSQL() string {
 	var b strings.Builder
 	t := s.targetSQL()
 	b.WriteString(s.columnCheckSQL())
+	b.WriteString(s.partitionCheckSQL())
 	switch s.Mode {
 	case "merge":
 		keys := make([]string, len(s.UniqueKey))
@@ -361,6 +374,27 @@ func (s *taskSpec) columnCheckSQL() string {
 	}
 	return fmt.Sprintf("CREATE TEMP TABLE %s AS SELECT * FROM %s LIMIT 0;\nSELECT error('the result''s columns are not the target''s, by name and in order') WHERE %s IS DISTINCT FROM %s;\n",
 		targetShape, s.targetSQL(), cols(resultTable), cols(targetShape))
+}
+
+// targetSpecs is the temp table that holds the one number the partition check reads. Reserved, like resultTable.
+const targetSpecs = "__rl_target_specs"
+
+// partitionCheckSQL refuses a write that removes or changes rows when the table has anything but ONE partition spec, before any write statement. An append is not asked. The count is read from
+// the catalog's own answer (iceberg_load_table_response), asked once into a temp table; a scalar subquery makes no row a NULL, which is refused like any other count that is not one, and a
+// failed request is an engine error of its own, which `-bail` stops at. The function's parser does not undo a doubled quote inside a quoted name (measured: it looks up `qt` for a table named
+// q"t), so a name holding a double quote could be answered for ANOTHER table and is refused as unreadable without asking.
+func (s *taskSpec) partitionCheckSQL() string {
+	if s.Mode == "append" {
+		return ""
+	}
+	if strings.Contains(strings.Join(s.Target.Namespace, "")+s.Target.Name, `"`) {
+		return fmt.Sprintf("SELECT error(%s);\n", sqlString(specsUnreadable))
+	}
+	return fmt.Sprintf("CREATE TEMP TABLE %[1]s AS SELECT (SELECT len(metadata['partition-specs']::VARIANT[]) FROM iceberg_load_table_response(%[2]s)) AS n;\n"+
+		"SELECT '%[3]s' FROM %[1]s WHERE n > 1;\n"+
+		"SELECT error(%[4]s) FROM %[1]s WHERE n > 1;\n"+
+		"SELECT error(%[5]s) FROM %[1]s WHERE n IS DISTINCT FROM 1;\n",
+		targetSpecs, sqlString(s.targetSQL()), repartitionedSentinel, sqlString(repartitionedRefusal), sqlString(specsUnreadable))
 }
 
 // writeFiles writes the two scripts the engine `.read`s and returns the tail of the main script: the row count, then the choice between them. The files are the runner's own, under

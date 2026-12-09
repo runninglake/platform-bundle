@@ -87,6 +87,9 @@ const (
 	classIO         = "io_error"
 	classHTTP       = "http_error"
 	classPermission = "permission_denied"
+
+	// classPartitioningChanged: a task would have removed or changed rows of a table that holds more than one partition spec (task.go). Nothing was written.
+	classPartitioningChanged = "partitioning_changed"
 )
 
 // classPrelude: the engine ran init, then failed inside the prelude the control plane
@@ -489,6 +492,10 @@ func run(ctx context.Context, cfg config) (metrics, int) {
 		if prelude != "" && !sentinelRan(outPath, preludeSentinel) {
 			note("the engine failed inside the control plane's prelude, before the statement ran; the sandbox may not reach the published dataset. Its stderr is above")
 			return finish(classPrelude, 1)
+		}
+		// The runner's own refusal, known by its own word on the engine's stdout and never by the engine's message.
+		if cfg.task != nil && sentinelRan(outPath, repartitionedSentinel) {
+			return finish(classPartitioningChanged, 1)
 		}
 		head := readHead(errorLog, 64<<10)
 		if strings.Contains(head, "Out of Memory Error") {
